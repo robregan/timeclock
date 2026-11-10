@@ -1,6 +1,89 @@
 import { useEffect, useState } from 'react'
 import { supabase } from './supabaseClient'
 
+// Preserve the { data, error } contract used throughout App.jsx while routing
+// PIN-authenticated operations through the server-side allowlisted API.
+// The manager account directory remains a public read-only RPC for now.
+async function clockRpc(name, payload = {}) {
+  if (name === 'list_active_managers') {
+    return supabase.rpc('list_active_managers')
+  }
+
+  const action = name === 'verify_employee_pin'
+    ? 'verify_manager_login'
+    : name
+  const actorId = payload.p_manager_id ?? payload.p_employee_id
+  const pin = payload.p_manager_pin ?? payload.p_pin
+  const params = {}
+
+  switch (name) {
+    case 'get_manager_hour_totals':
+    case 'get_manager_shift_details':
+      params.startDate = payload.p_start_date
+      params.endDate = payload.p_end_date
+      break
+    case 'submit_missed_shift_request':
+    case 'submit_shift_correction':
+      params.clockIn = payload.p_requested_clock_in
+      params.clockOut = payload.p_requested_clock_out
+      params.reason = payload.p_reason
+      if (name === 'submit_shift_correction') {
+        params.timeEntryId = payload.p_time_entry_id
+      }
+      break
+    case 'review_shift_correction':
+      params.requestId = payload.p_request_id
+      params.decision = payload.p_decision
+      params.note = payload.p_manager_note
+      break
+    case 'manager_approve_edited_request':
+      params.requestId = payload.p_request_id
+      params.clockIn = payload.p_clock_in
+      params.clockOut = payload.p_clock_out
+      params.reason = payload.p_edit_reason
+      break
+    case 'manager_create_manual_shift':
+    case 'manager_update_time_entry':
+      params.clockIn = payload.p_clock_in
+      params.clockOut = payload.p_clock_out
+      params.reason = payload.p_edit_reason
+      if (name === 'manager_create_manual_shift') {
+        params.employeeId = payload.p_employee_id
+      } else {
+        params.timeEntryId = payload.p_time_entry_id
+      }
+      break
+  }
+
+  const { data, error } = await supabase.functions.invoke('clock-api', {
+    body: { action, actorId, pin, params },
+  })
+
+  if (error) {
+    const status = error.context?.status
+    let responseBody
+    try {
+      responseBody = await error.context?.clone?.().json()
+    } catch {
+      // The server might return a non-JSON gateway error.
+    }
+
+    // An invalid manager PIN is a normal login failure, not a server outage.
+    if (name === 'verify_employee_pin' && status === 401) {
+      return { data: false, error: null }
+    }
+
+    const message = typeof responseBody?.error === 'string'
+      ? responseBody.error
+      : (error.message || 'Could not contact ShiftClock')
+    const normalizedError = new Error(message)
+    normalizedError.status = status
+    return { data: null, error: normalizedError }
+  }
+
+  return { data: data?.data ?? null, error: null }
+}
+
 const AUTO_LOGOUT_MINUTES = 5
 const AUTO_LOGOUT_MS = AUTO_LOGOUT_MINUTES * 60 * 1000
 
@@ -12,7 +95,8 @@ function readCachedRoster() {
   try {
     const saved = JSON.parse(localStorage.getItem(ROSTER_CACHE_KEY) || 'null')
     if (!saved || !Array.isArray(saved.employees)) return null
-    if (typeof saved.savedAt !== 'number' || !Number.isFinite(saved.savedAt)) return null
+    if (typeof saved.savedAt !== 'number' || !Number.isFinite(saved.savedAt))
+      return null
 
     const employees = saved.employees.filter(
       (employee) =>
@@ -29,19 +113,24 @@ function readCachedRoster() {
 function isNetworkFailure(error) {
   if (!navigator.onLine) return true
   const message = String(error?.message ?? '')
-  return /failed to fetch|fetch failed|networkerror|network request failed|err_internet_disconnected|econn|enotfound|timeout/i.test(message)
+  return /failed to fetch|fetch failed|networkerror|network request failed|err_internet_disconnected|econn|enotfound|timeout/i.test(
+    message,
+  )
 }
 
 function saveRoster(employees, savedAt) {
   try {
-    localStorage.setItem(ROSTER_CACHE_KEY, JSON.stringify({
-      savedAt,
-      employees: employees.map((employee) => ({
-        id: employee.id,
-        name: employee.name,
-        can_clock: true,
-      })),
-    }))
+    localStorage.setItem(
+      ROSTER_CACHE_KEY,
+      JSON.stringify({
+        savedAt,
+        employees: employees.map((employee) => ({
+          id: employee.id,
+          name: employee.name,
+          can_clock: true,
+        })),
+      }),
+    )
   } catch (error) {
     // The online clock still works if local storage is disabled or full.
     console.warn('Could not save employee roster locally:', error)
@@ -112,7 +201,7 @@ const translations = {
   en: {
     staffLabel: 'Hapgood Staff',
     employeeTimeClock: 'Time Clock',
-    loginInstructions: 'Choose your name, then enter your PIN.',
+    loginInstructions: 'Enter your 4-digit PIN to clock in or out.',
     employee: 'Employee',
     pin: '4-digit PIN',
     checking: 'Checking...',
@@ -160,20 +249,26 @@ const translations = {
     reason: 'Reason',
     reasonTooShort: 'Please enter a reason (at least 3 characters).',
 
-    connectionUnavailable: 'Unable to reach ShiftClock. Online clock-in and PIN verification are unavailable.',
-    cachedRosterNotice: 'Showing the last saved employee list. Names may be out of date.',
-    noCachedRoster: 'Connect to the internet once to save the employee list on this device.',
+    connectionUnavailable:
+      'Unable to reach ShiftClock. Online clock-in and PIN verification are unavailable.',
+    cachedRosterNotice:
+      'Showing the last saved employee list. Names may be out of date.',
+    noCachedRoster:
+      'Connect to the internet once to save the employee list on this device.',
     savedRosterAt: 'Employee list saved',
     retryConnection: 'Retry connection',
-    offlineLogin: 'No hours have been recorded. Please reconnect before clocking in or out.',
-    pinServerError: 'Could not reach the server to verify your PIN. Try again when connected.',
-    offlineActionsNote: 'Clocking in, corrections, and manager changes require a connection.',
+    offlineLogin:
+      'No hours have been recorded. Please reconnect before clocking in or out.',
+    pinServerError:
+      'Could not reach the server to verify your PIN. Try again when connected.',
+    offlineActionsNote:
+      'Clocking in, corrections, and manager changes require a connection.',
     reasonPlaceholder: 'Example: I forgot to clock out before leaving.',
     submitting: 'Submitting...',
     submitCorrection: 'Submit Correction Request',
     submitMissedShift: 'Submit Missed Shift Request',
     errors: {
-      loginFields: 'Select an employee and enter a 4-digit PIN.',
+      loginFields: 'Enter a 4-digit PIN.',
       incorrectPin: 'Incorrect PIN.',
       employeeNotFound: 'Could not find that employee.',
       loadEmployees: 'Could not load employees.',
@@ -199,7 +294,7 @@ const translations = {
   es: {
     staffLabel: 'Personal de Hapgood',
     employeeTimeClock: 'Reloj',
-    loginInstructions: 'Selecciona tu nombre e ingresa tu PIN.',
+    loginInstructions: 'Ingresa tu PIN de 4 dígitos para marcar entrada o salida.',
     employee: 'Empleado',
     pin: 'PIN de 4 dígitos',
     checking: 'Verificando...',
@@ -247,20 +342,26 @@ const translations = {
     reason: 'Motivo',
     reasonTooShort: 'Escribe un motivo (al menos 3 caracteres).',
 
-    connectionUnavailable: 'Sin conexión con ShiftClock. No se puede registrar la entrada ni verificar el PIN.',
-    cachedRosterNotice: 'Se muestra la última lista de empleados guardada. Puede estar desactualizada.',
-    noCachedRoster: 'Conéctate a internet una vez para guardar la lista de empleados en este dispositivo.',
+    connectionUnavailable:
+      'Sin conexión con ShiftClock. No se puede registrar la entrada ni verificar el PIN.',
+    cachedRosterNotice:
+      'Se muestra la última lista de empleados guardada. Puede estar desactualizada.',
+    noCachedRoster:
+      'Conéctate a internet una vez para guardar la lista de empleados en este dispositivo.',
     savedRosterAt: 'Lista de empleados guardada',
     retryConnection: 'Reintentar conexión',
-    offlineLogin: 'No se registraron horas. Conéctate antes de marcar entrada o salida.',
-    pinServerError: 'No se pudo conectar al servidor para verificar el PIN. Inténtalo cuando haya conexión.',
-    offlineActionsNote: 'Para registrar horas o hacer cambios se necesita conexión.',
+    offlineLogin:
+      'No se registraron horas. Conéctate antes de marcar entrada o salida.',
+    pinServerError:
+      'No se pudo conectar al servidor para verificar el PIN. Inténtalo cuando haya conexión.',
+    offlineActionsNote:
+      'Para registrar horas o hacer cambios se necesita conexión.',
     reasonPlaceholder: 'Ejemplo: Olvidé marcar la salida antes de irme.',
     submitting: 'Enviando...',
     submitCorrection: 'Enviar solicitud de corrección',
     submitMissedShift: 'Enviar solicitud de turno olvidado',
     errors: {
-      loginFields: 'Selecciona un empleado e ingresa un PIN de 4 dígitos.',
+      loginFields: 'Ingresa un PIN de 4 dígitos.',
       incorrectPin: 'PIN incorrecto.',
       employeeNotFound: 'No se pudo encontrar a ese empleado.',
       loadEmployees: 'No se pudo cargar la lista de empleados.',
@@ -329,13 +430,25 @@ function LanguageToggle({ language, onChange }) {
   )
 }
 
-function ConnectionNotice({ t, usingCachedRoster, rosterSavedAt, onRetry, loading, showRosterDetails = true }) {
+function ConnectionNotice({
+  t,
+  usingCachedRoster,
+  rosterSavedAt,
+  onRetry,
+  loading,
+  showRosterDetails = true,
+}) {
   return (
-    <div role='status' className='mb-6 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950'>
+    <div
+      role='status'
+      className='mb-6 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950'
+    >
       <p className='font-semibold'>{t.connectionUnavailable}</p>
       <p className='mt-2'>
         {showRosterDetails
-          ? (usingCachedRoster ? t.cachedRosterNotice : t.noCachedRoster)
+          ? usingCachedRoster
+            ? t.cachedRosterNotice
+            : t.noCachedRoster
           : t.offlineActionsNote}
       </p>
       {showRosterDetails && usingCachedRoster && rosterSavedAt && (
@@ -356,7 +469,8 @@ function ConnectionNotice({ t, usingCachedRoster, rosterSavedAt, onRetry, loadin
 }
 
 function App() {
-  const isManagerRoute = window.location.pathname.replace(/\/+$/, '') === '/manager'
+  const isManagerRoute =
+    window.location.pathname.replace(/\/+$/, '') === '/manager'
 
   const [employees, setEmployees] = useState([])
 
@@ -418,8 +532,12 @@ function App() {
     formatDateForInput(addDays(currentWeekStart, 6)),
   )
 
-  const [appliedStartDate, setAppliedStartDate] = useState(() => formatDateForInput(currentWeekStart))
-  const [appliedEndDate, setAppliedEndDate] = useState(() => formatDateForInput(addDays(currentWeekStart, 6)))
+  const [appliedStartDate, setAppliedStartDate] = useState(() =>
+    formatDateForInput(currentWeekStart),
+  )
+  const [appliedEndDate, setAppliedEndDate] = useState(() =>
+    formatDateForInput(addDays(currentWeekStart, 6)),
+  )
 
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
@@ -428,12 +546,21 @@ function App() {
   const [currentTime, setCurrentTime] = useState(new Date())
 
   useEffect(() => {
-    void loadEmployees()
+    if (isManagerRoute) {
+      void loadEmployees()
+    } else {
+      setLoading(false)
+    }
 
     function handleOnline() {
       setBrowserOnline(true)
-      void loadEmployees()
+
+      if (isManagerRoute) {
+        void loadEmployees()
+      } else {
+        setServerUnavailable(false)
       }
+    }
 
     function handleOffline() {
       setBrowserOnline(false)
@@ -515,6 +642,15 @@ function App() {
     }
   }, [pin, loggedInEmployee, submitting, loading])
 
+  function retryConnection() {
+    setBrowserOnline(navigator.onLine)
+    setServerUnavailable(false)
+    setErrorMessage('')
+    if (isManagerRoute && !loggedInEmployee) {
+      void loadEmployees()
+    }
+  }
+
   function changeLanguage(nextLanguage) {
     setLanguage(nextLanguage)
     localStorage.setItem('employeeLanguage', nextLanguage)
@@ -553,7 +689,7 @@ function App() {
       ? 'list_active_managers'
       : 'list_clockable_employees'
 
-    const { data, error } = await supabase.rpc(employeeListFunction)
+    const { data, error } = await clockRpc(employeeListFunction)
 
     if (error) {
       console.error('Employee list fetch failed:', error)
@@ -561,7 +697,8 @@ function App() {
       setServerUnavailable(isDisconnected)
 
       // Manager accounts aren't cached; don't mistake API permission errors for being offline.
-      const saved = isDisconnected && !isManagerRoute ? readCachedRoster() : null
+      const saved =
+        isDisconnected && !isManagerRoute ? readCachedRoster() : null
       if (saved) {
         setEmployees(saved.employees)
         setSelectedEmployeeId((current) =>
@@ -578,7 +715,9 @@ function App() {
         setRosterSavedAt(null)
       }
       if (!isDisconnected) {
-        setErrorMessage(translations[isManagerRoute ? 'en' : language].errors.loadEmployees)
+        setErrorMessage(
+          translations[isManagerRoute ? 'en' : language].errors.loadEmployees,
+        )
       }
     } else {
       const employeeList = data ?? []
@@ -600,8 +739,15 @@ function App() {
     setLoading(false)
   }
 
-  async function loadClockableEmployees() {
-    const { data, error } = await supabase.rpc('list_clockable_employees')
+  async function loadClockableEmployees(
+    managerId = loggedInEmployee?.id,
+    managerPin = pin,
+  ) {
+    if (!managerId || !managerPin) return []
+    const { data, error } = await clockRpc('list_clockable_employees', {
+      p_manager_id: managerId,
+      p_manager_pin: managerPin,
+    })
 
     if (error) {
       console.error(error)
@@ -624,7 +770,11 @@ function App() {
 
     const pinToUse = pinOverride
 
-    if (!selectedEmployeeId || pinToUse.length !== 4) {
+    if (
+      pinToUse.length !== 4 ||
+      !/^\d{4}$/.test(pinToUse) ||
+      (isManagerRoute && !selectedEmployeeId)
+    ) {
       setErrorMessage(loginT.errors.loginFields)
       return
     }
@@ -632,30 +782,76 @@ function App() {
     setSubmitting(true)
     setErrorMessage('')
 
-    const { data, error } = await supabase.rpc('verify_employee_pin', {
-      p_employee_id: selectedEmployeeId,
-      p_pin: pinToUse,
-    })
+    let employee
 
-    if (error) {
-      console.error('PIN verification failed:', error)
-      const isDisconnected = isNetworkFailure(error)
-      setServerUnavailable(isDisconnected)
-      setErrorMessage(isDisconnected ? loginT.pinServerError : error.message || loginT.pinServerError)
-      setPin('')
-      setSubmitting(false)
-      return
+    if (isManagerRoute) {
+      // Preserve the existing manager authentication flow.
+      const { data, error } = await clockRpc('verify_employee_pin', {
+        p_employee_id: selectedEmployeeId,
+        p_pin: pinToUse,
+      })
+
+      if (error) {
+        console.error('Manager PIN verification failed:', error)
+        const isDisconnected = isNetworkFailure(error)
+        setServerUnavailable(isDisconnected)
+        setErrorMessage(
+          isDisconnected
+            ? loginT.pinServerError
+            : error.message || loginT.pinServerError,
+        )
+        setPin('')
+        setSubmitting(false)
+        return
+      }
+
+      if (data !== true) {
+        setErrorMessage(loginT.errors.incorrectPin)
+        setPin('')
+        setSubmitting(false)
+        return
+      }
+
+      employee = employees.find((item) => item.id === selectedEmployeeId)
+    } else {
+      // Employee login requires only the four-digit PIN.
+      const { data, error } = await supabase.functions.invoke(
+        'employee-pin-login',
+        {
+          body: { pin: pinToUse },
+        },
+      )
+
+      if (error) {
+        console.error('Employee PIN login failed:', error)
+
+        const status = error.context?.status
+        const isDisconnected =
+          isNetworkFailure(error) ||
+          error.name === 'FunctionsFetchError' ||
+          error.name === 'FunctionsRelayError'
+
+        setServerUnavailable(isDisconnected)
+
+        if (status === 401) {
+          setErrorMessage(loginT.errors.incorrectPin)
+        } else if (status === 429) {
+          setErrorMessage(
+            language === 'es'
+              ? 'Demasiados intentos. Inténtalo más tarde.'
+              : 'Too many attempts. Please try again later.',
+          )
+        } else {
+          setErrorMessage(loginT.pinServerError)
+        }
+
+        setPin('')
+        setSubmitting(false)
+        return
+      }
+
+      employee = data?.employee
     }
-
-    if (data !== true) {
-      setErrorMessage(loginT.errors.incorrectPin)
-      setPin('')
-      setSubmitting(false)
-      return
-    }
-
-    setServerUnavailable(false)
-    const employee = employees.find((item) => item.id === selectedEmployeeId)
 
     if (!employee) {
       setErrorMessage(loginT.errors.employeeNotFound)
@@ -671,24 +867,24 @@ function App() {
       return
     }
 
-    if (!isManagerRoute && employee.can_clock === false) {
+    if (!isManagerRoute && employee.can_clock !== true) {
       setErrorMessage(loginT.errors.employeeNotFound)
       setPin('')
       setSubmitting(false)
       return
     }
 
+    setServerUnavailable(false)
     setLoggedInEmployee(employee)
     setSuccessMessage('')
     setHideRecentShifts(false)
     setShowAllRecentShifts(false)
     setAllRecentShiftsLoaded(false)
-    setAllRecentShiftsLoaded(false)
 
     if (isManagerRoute) {
       await Promise.all([
         refreshManagerDashboard(employee.id, pinToUse),
-        loadClockableEmployees(),
+        loadClockableEmployees(employee.id, pinToUse),
       ])
     } else {
       await Promise.all([
@@ -711,7 +907,7 @@ function App() {
     setLoading(true)
     setErrorMessage('')
 
-    const { data, error } = await supabase.rpc('get_employee_entries', {
+    const { data, error } = await clockRpc('get_employee_entries', {
       p_employee_id: employeeId,
       p_pin: employeePin,
     })
@@ -738,7 +934,7 @@ function App() {
     setLoadingAllShifts(true)
     setErrorMessage('')
 
-    const { data, error } = await supabase.rpc('get_employee_all_entries', {
+    const { data, error } = await clockRpc('get_employee_all_entries', {
       p_employee_id: employeeId,
       p_pin: employeePin,
     })
@@ -803,8 +999,8 @@ function App() {
     }
 
     const [totalsResponse, shiftsResponse] = await Promise.all([
-      supabase.rpc('get_manager_hour_totals', payload),
-      supabase.rpc('get_manager_shift_details', payload),
+      clockRpc('get_manager_hour_totals', payload),
+      clockRpc('get_manager_shift_details', payload),
     ])
 
     if (totalsResponse.error || shiftsResponse.error) {
@@ -842,7 +1038,7 @@ function App() {
       return
     }
 
-    const { data, error } = await supabase.rpc(
+    const { data, error } = await clockRpc(
       'get_pending_correction_requests',
       {
         p_manager_id: managerId,
@@ -853,7 +1049,9 @@ function App() {
     if (error) {
       console.error(error)
       setPendingLoadFailed(true)
-      setErrorMessage('Could not load pending correction requests. Provisional totals may be incomplete.')
+      setErrorMessage(
+        'Could not load pending correction requests. Provisional totals may be incomplete.',
+      )
       setPendingCorrections([])
     } else {
       setPendingLoadFailed(false)
@@ -869,7 +1067,7 @@ function App() {
       return
     }
 
-    const { data, error } = await supabase.rpc(
+    const { data, error } = await clockRpc(
       'get_employee_correction_requests',
       {
         p_employee_id: employeeId,
@@ -908,7 +1106,7 @@ function App() {
     setSubmitting(true)
     setErrorMessage('')
 
-    const { error } = await supabase.rpc('clock_in_employee', {
+    const { error } = await clockRpc('clock_in_employee', {
       p_employee_id: loggedInEmployee.id,
       p_pin: pin,
     })
@@ -940,7 +1138,7 @@ function App() {
     setSubmitting(true)
     setErrorMessage('')
 
-    const { error } = await supabase.rpc('clock_out_employee', {
+    const { error } = await clockRpc('clock_out_employee', {
       p_employee_id: loggedInEmployee.id,
       p_pin: pin,
     })
@@ -1037,7 +1235,10 @@ function App() {
       return 'This approval would create overlapping shifts. Reject this request or remove the conflicting shift first.'
     }
 
-    if (message.includes('manager_approve_edited_request') || message.includes('schema cache')) {
+    if (
+      message.includes('manager_approve_edited_request') ||
+      message.includes('schema cache')
+    ) {
       return 'The Edit & Approve database function is not installed. Run the companion SQL file in Supabase.'
     }
 
@@ -1173,7 +1374,7 @@ function App() {
             p_edit_reason: managerShiftReason.trim(),
           }
 
-    const { error } = await supabase.rpc(rpcName, rpcPayload)
+    const { error } = await clockRpc(rpcName, rpcPayload)
 
     if (error) {
       console.error(error)
@@ -1250,7 +1451,7 @@ function App() {
             p_reason: correctionReason.trim(),
           }
 
-    const { error } = await supabase.rpc(rpcName, rpcPayload)
+    const { error } = await clockRpc(rpcName, rpcPayload)
 
     if (error) {
       console.error(error)
@@ -1281,19 +1482,27 @@ function App() {
     }
 
     if (decision === 'approved') {
-      const request = pendingCorrections.find((item) => item.request_id === requestId)
+      const request = pendingCorrections.find(
+        (item) => item.request_id === requestId,
+      )
       const proposedHours = request
-        ? (new Date(request.requested_clock_out) - new Date(request.requested_clock_in)) / 3600000
+        ? (new Date(request.requested_clock_out) -
+            new Date(request.requested_clock_in)) /
+          3600000
         : 0
-      if (proposedHours > 16 && !window.confirm(
-        `This request spans ${proposedHours.toFixed(1)} hours. Double-check the dates and times before approving. Continue?`,
-      )) return
+      if (
+        proposedHours > 16 &&
+        !window.confirm(
+          `This request spans ${proposedHours.toFixed(1)} hours. Double-check the dates and times before approving. Continue?`,
+        )
+      )
+        return
     }
 
     setReviewingRequestId(requestId)
     setErrorMessage('')
 
-    const { error } = await supabase.rpc('review_shift_correction', {
+    const { error } = await clockRpc('review_shift_correction', {
       p_manager_id: loggedInEmployee.id,
       p_pin: pin,
       p_request_id: requestId,
@@ -1310,7 +1519,9 @@ function App() {
       setActiveManagerNoteId(null)
 
       await refreshManagerDashboard()
-      setSuccessMessage(decision === 'approved' ? 'Correction approved.' : 'Request rejected.')
+      setSuccessMessage(
+        decision === 'approved' ? 'Correction approved.' : 'Request rejected.',
+      )
     }
 
     setReviewingRequestId(null)
@@ -1344,24 +1555,31 @@ function App() {
     const clockIn = new Date(pendingEditClockIn)
     const clockOut = new Date(pendingEditClockOut)
     if (
-      !pendingEditClockIn || !pendingEditClockOut ||
+      !pendingEditClockIn ||
+      !pendingEditClockOut ||
       !Number.isFinite(clockIn.getTime()) ||
       !Number.isFinite(clockOut.getTime()) ||
       clockOut <= clockIn ||
       pendingEditReason.trim().length < 3
     ) {
-      setErrorMessage('Enter valid clock-in/out times and a reason of at least 3 characters.')
+      setErrorMessage(
+        'Enter valid clock-in/out times and a reason of at least 3 characters.',
+      )
       return
     }
 
     const proposedHours = (clockOut - clockIn) / 3600000
-    if (proposedHours > 16 && !window.confirm(
-      `These times span ${proposedHours.toFixed(1)} hours. Please confirm the dates before saving. Continue?`,
-    )) return
+    if (
+      proposedHours > 16 &&
+      !window.confirm(
+        `These times span ${proposedHours.toFixed(1)} hours. Please confirm the dates before saving. Continue?`,
+      )
+    )
+      return
 
     setSubmitting(true)
     setErrorMessage('')
-    const { error } = await supabase.rpc('manager_approve_edited_request', {
+    const { error } = await clockRpc('manager_approve_edited_request', {
       p_manager_id: loggedInEmployee.id,
       p_manager_pin: pin,
       p_request_id: pendingEditRequest.request_id,
@@ -1584,13 +1802,21 @@ function App() {
         .sort((a, b) => new Date(a.clock_in) - new Date(b.clock_in))
 
       const pending = pendingForEmployee(employee.employee_id)
-      const pendingAdjustment = pending.reduce((sum, request) => sum + requestAdjustmentSeconds(request), 0)
-      const totalIncludingPending = Number(employee.total_seconds ?? 0) + pendingAdjustment
+      const pendingAdjustment = pending.reduce(
+        (sum, request) => sum + requestAdjustmentSeconds(request),
+        0,
+      )
+      const totalIncludingPending =
+        Number(employee.total_seconds ?? 0) + pendingAdjustment
 
       lines.push(employee.employee_name)
       lines.push(`Recorded: ${formatSeconds(employee.total_seconds)}`)
-      lines.push(`Pending adjustment: ${formatSignedSeconds(pendingAdjustment)}`)
-      lines.push(`Total including pending (unverified): ${formatSeconds(totalIncludingPending)}`)
+      lines.push(
+        `Pending adjustment: ${formatSignedSeconds(pendingAdjustment)}`,
+      )
+      lines.push(
+        `Total including pending (unverified): ${formatSeconds(totalIncludingPending)}`,
+      )
       lines.push(`Pending requests: ${pending.length}`)
       lines.push(
         `Shifts: ${employee.shift_count} ${
@@ -1693,28 +1919,52 @@ function App() {
   // Build the display from recorded shifts + pending *adjustments*.
   // Corrections replace the old duration, rather than adding the entire requested shift.
   const rangeStartMs = new Date(`${appliedStartDate}T00:00:00`).getTime()
-  const rangeEndMs = addDays(new Date(`${appliedEndDate}T00:00:00`), 1).getTime()
+  const rangeEndMs = addDays(
+    new Date(`${appliedEndDate}T00:00:00`),
+    1,
+  ).getTime()
 
   function requestTouchesCurrentRange(request) {
     return (
-      clippedShiftSeconds(request.requested_clock_in, request.requested_clock_out, rangeStartMs, rangeEndMs) > 0 ||
+      clippedShiftSeconds(
+        request.requested_clock_in,
+        request.requested_clock_out,
+        rangeStartMs,
+        rangeEndMs,
+      ) > 0 ||
       (request.request_type === 'correction' &&
-        clippedShiftSeconds(request.original_clock_in, request.original_clock_out, rangeStartMs, rangeEndMs) > 0)
+        clippedShiftSeconds(
+          request.original_clock_in,
+          request.original_clock_out,
+          rangeStartMs,
+          rangeEndMs,
+        ) > 0)
     )
   }
 
   function requestAdjustmentSeconds(request) {
     const proposed = clippedShiftSeconds(
-      request.requested_clock_in, request.requested_clock_out, rangeStartMs, rangeEndMs,
+      request.requested_clock_in,
+      request.requested_clock_out,
+      rangeStartMs,
+      rangeEndMs,
     )
-    const recorded = request.request_type === 'correction'
-      ? clippedShiftSeconds(request.original_clock_in, request.original_clock_out, rangeStartMs, rangeEndMs)
-      : 0
+    const recorded =
+      request.request_type === 'correction'
+        ? clippedShiftSeconds(
+            request.original_clock_in,
+            request.original_clock_out,
+            rangeStartMs,
+            rangeEndMs,
+          )
+        : 0
     return proposed - recorded
   }
 
   function pendingForEmployee(employeeId) {
-    return pendingCorrections.filter((request) => request.employee_id === employeeId)
+    return pendingCorrections.filter(
+      (request) => request.employee_id === employeeId,
+    )
   }
 
   function formatSignedSeconds(seconds) {
@@ -1723,7 +1973,9 @@ function App() {
   }
 
   const displayedManagerEmployees = [...managerTotals]
-  const knownEmployeeIds = new Set(managerTotals.map((item) => item.employee_id))
+  const knownEmployeeIds = new Set(
+    managerTotals.map((item) => item.employee_id),
+  )
   for (const employee of clockableEmployees) {
     if (knownEmployeeIds.has(employee.id)) continue
     knownEmployeeIds.add(employee.id)
@@ -1753,7 +2005,8 @@ function App() {
   })
 
   const pendingAdjustmentSeconds = pendingCorrections.reduce(
-    (total, request) => total + requestAdjustmentSeconds(request), 0,
+    (total, request) => total + requestAdjustmentSeconds(request),
+    0,
   )
 
   const totalTeamSeconds = managerTotals.reduce(
@@ -1781,10 +2034,10 @@ function App() {
           {connectionUnavailable && (
             <ConnectionNotice
               t={loginT}
-              showRosterDetails={!isManagerRoute}
+              showRosterDetails={false}
               usingCachedRoster={!isManagerRoute && usingCachedRoster}
               rosterSavedAt={rosterSavedAt}
-              onRetry={() => void loadEmployees()}
+              onRetry={retryConnection}
               loading={loading}
             />
           )}
@@ -1819,7 +2072,7 @@ function App() {
             onSubmit={logIn}
           >
             <div className='space-y-5'>
-              {isManagerRoute ? (
+              {isManagerRoute && (
                 <div className='rounded-2xl border border-stone-200 bg-stone-50 px-4 py-4'>
                   <p className='text-sm font-semibold text-stone-700'>
                     Manager access
@@ -1827,37 +2080,6 @@ function App() {
                   <p className='mt-1 text-sm text-stone-500'>
                     Enter the manager PIN below.
                   </p>
-                </div>
-              ) : (
-                <div>
-                  <label
-                    className='mb-2 block text-sm font-semibold text-stone-700'
-                    htmlFor='employee'
-                  >
-                    {loginT.employee}
-                  </label>
-
-                  <select
-                    id='employee'
-                    value={selectedEmployeeId}
-                    onChange={(event) =>
-                      setSelectedEmployeeId(event.target.value)
-                    }
-                    disabled={loading || submitting}
-                    className='w-full rounded-xl border border-stone-300 bg-stone-50 px-4 py-3 text-base text-stone-900 outline-none transition focus:border-[#68785b] focus:ring-4 focus:ring-[#68785b]/15 disabled:cursor-not-allowed disabled:opacity-60'
-                  >
-                    {employees.length === 0 && (
-                      <option value=''>
-                        {loading ? 'Loading...' : 'No employees found'}
-                      </option>
-                    )}
-
-                    {employees.map((employee) => (
-                      <option key={employee.id} value={employee.id}>
-                        {employee.name}
-                      </option>
-                    ))}
-                  </select>
                 </div>
               )}
 
@@ -1886,7 +2108,9 @@ function App() {
                       key={digit}
                       type='button'
                       onClick={() => addPinDigit(String(digit))}
-                      disabled={connectionUnavailable || submitting || pin.length >= 4}
+                      disabled={
+                        connectionUnavailable || submitting || pin.length >= 4
+                      }
                       className='mx-auto flex h-20 w-20 items-center justify-center rounded-full border border-stone-300 bg-white text-2xl font-semibold text-stone-900 shadow-sm transition hover:bg-stone-50 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50'
                     >
                       {digit}
@@ -1905,7 +2129,9 @@ function App() {
                   <button
                     type='button'
                     onClick={() => addPinDigit('0')}
-                    disabled={connectionUnavailable || submitting || pin.length >= 4}
+                    disabled={
+                      connectionUnavailable || submitting || pin.length >= 4
+                    }
                     className='mx-auto flex h-20 w-20 items-center justify-center rounded-full border border-stone-300 bg-white text-2xl font-semibold text-stone-900 shadow-sm transition hover:bg-stone-50 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50'
                   >
                     0
@@ -1936,7 +2162,6 @@ function App() {
               </p>
             )}
           </form>
-
         </div>
       </main>
     )
@@ -1952,7 +2177,7 @@ function App() {
               showRosterDetails={false}
               usingCachedRoster={false}
               rosterSavedAt={null}
-              onRetry={() => void loadEmployees()}
+              onRetry={retryConnection}
               loading={loading}
             />
           )}
@@ -2057,7 +2282,9 @@ function App() {
               <button
                 type='button'
                 onClick={() => openManagerAddShiftForm()}
-                disabled={loading || submitting || clockableEmployees.length === 0}
+                disabled={
+                  loading || submitting || clockableEmployees.length === 0
+                }
                 className='rounded-xl bg-white/10 px-5 py-3 text-sm font-semibold ring-1 ring-white/15 transition hover:bg-white/15 disabled:opacity-50'
               >
                 Add Shift
@@ -2082,7 +2309,8 @@ function App() {
 
           {pendingLoadFailed && (
             <p className='mb-6 rounded-xl border border-red-200 bg-red-50 px-4 py-3 font-semibold text-red-800'>
-              Pending requests could not be loaded. Totals shown here are incomplete until you refresh successfully.
+              Pending requests could not be loaded. Totals shown here are
+              incomplete until you refresh successfully.
             </p>
           )}
 
@@ -2107,7 +2335,9 @@ function App() {
                 {formatSignedSeconds(pendingAdjustmentSeconds)}
               </p>
               <p className='mt-2 text-xs text-amber-800'>
-                {pendingCorrections.length} {pendingCorrections.length === 1 ? 'request' : 'requests'} awaiting review
+                {pendingCorrections.length}{' '}
+                {pendingCorrections.length === 1 ? 'request' : 'requests'}{' '}
+                awaiting review
               </p>
             </article>
 
@@ -2129,7 +2359,9 @@ function App() {
                 </h2>
                 <p className='mt-1 text-sm text-stone-500'>
                   Recorded and provisional hours from{' '}
-                  {new Date(`${appliedStartDate}T00:00:00`).toLocaleDateString()}
+                  {new Date(
+                    `${appliedStartDate}T00:00:00`,
+                  ).toLocaleDateString()}
                   {' through '}
                   {new Date(`${appliedEndDate}T00:00:00`).toLocaleDateString()}
                 </p>
@@ -2160,11 +2392,17 @@ function App() {
                   const employeeShifts = getManagerShiftsForEmployee(
                     employee.employee_id,
                   )
-                  const employeePending = pendingForEmployee(employee.employee_id)
-                  const employeeAdjustmentSeconds = employeePending.reduce(
-                    (total, request) => total + requestAdjustmentSeconds(request), 0,
+                  const employeePending = pendingForEmployee(
+                    employee.employee_id,
                   )
-                  const employeeTotalIncludingPending = Number(employee.total_seconds ?? 0) + employeeAdjustmentSeconds
+                  const employeeAdjustmentSeconds = employeePending.reduce(
+                    (total, request) =>
+                      total + requestAdjustmentSeconds(request),
+                    0,
+                  )
+                  const employeeTotalIncludingPending =
+                    Number(employee.total_seconds ?? 0) +
+                    employeeAdjustmentSeconds
 
                   return (
                     <article
@@ -2194,7 +2432,10 @@ function App() {
                             )}
                             {employeePending.length > 0 && (
                               <span className='rounded-full bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-800'>
-                                ⚠ {employeePending.length} pending {employeePending.length === 1 ? 'request' : 'requests'}
+                                ⚠ {employeePending.length} pending{' '}
+                                {employeePending.length === 1
+                                  ? 'request'
+                                  : 'requests'}
                               </span>
                             )}
                           </div>
@@ -2219,7 +2460,9 @@ function App() {
                             </p>
                             {employeePending.length > 0 && (
                               <p className='mt-1 text-xs font-semibold text-amber-800'>
-                                Recorded {formatSeconds(employee.total_seconds)} · Pending {formatSignedSeconds(employeeAdjustmentSeconds)}
+                                Recorded {formatSeconds(employee.total_seconds)}{' '}
+                                · Pending{' '}
+                                {formatSignedSeconds(employeeAdjustmentSeconds)}
                               </p>
                             )}
                           </div>
@@ -2232,15 +2475,24 @@ function App() {
                       {isExpanded && (
                         <div className='border-t border-stone-200 bg-white px-4 py-4'>
                           {employeePending.length > 0 && (
-                            <section className='mb-5 space-y-3' aria-label='Pending shift requests'>
+                            <section
+                              className='mb-5 space-y-3'
+                              aria-label='Pending shift requests'
+                            >
                               <h4 className='font-semibold text-amber-900'>
                                 Corrections to review ({employeePending.length})
                               </h4>
                               {employeePending.map((request) => (
-                                <article key={request.request_id} className='rounded-xl border border-amber-200 bg-amber-50 p-4'>
+                                <article
+                                  key={request.request_id}
+                                  className='rounded-xl border border-amber-200 bg-amber-50 p-4'
+                                >
                                   <div className='flex flex-wrap items-center justify-between gap-2'>
                                     <p className='font-semibold text-stone-900'>
-                                      {request.request_type === 'missing_shift' ? 'Missed shift' : 'Shift correction'} · {formatDate(request.requested_clock_in)}
+                                      {request.request_type === 'missing_shift'
+                                        ? 'Missed shift'
+                                        : 'Shift correction'}{' '}
+                                      · {formatDate(request.requested_clock_in)}
                                     </p>
                                     <span className='rounded-full bg-amber-200 px-2.5 py-1 text-xs font-semibold text-amber-900'>
                                       Needs approval
@@ -2248,35 +2500,65 @@ function App() {
                                   </div>
                                   {!requestTouchesCurrentRange(request) && (
                                     <p className='mt-2 text-xs font-semibold text-amber-900'>
-                                      Outside selected report dates · not included in the hours above
+                                      Outside selected report dates · not
+                                      included in the hours above
                                     </p>
                                   )}
                                   {request.request_type === 'correction' && (
                                     <p className='mt-2 text-sm text-stone-600'>
-                                      Recorded: {formatDateTime(request.original_clock_in)} – {request.original_clock_out ? formatDateTime(request.original_clock_out) : 'Still open'}
+                                      Recorded:{' '}
+                                      {formatDateTime(
+                                        request.original_clock_in,
+                                      )}{' '}
+                                      –{' '}
+                                      {request.original_clock_out
+                                        ? formatDateTime(
+                                            request.original_clock_out,
+                                          )
+                                        : 'Still open'}
                                     </p>
                                   )}
                                   <p className='mt-2 text-sm font-semibold text-stone-900'>
-                                    Requested: {formatDateTime(request.requested_clock_in)} – {formatDateTime(request.requested_clock_out)}
+                                    Requested:{' '}
+                                    {formatDateTime(request.requested_clock_in)}{' '}
+                                    –{' '}
+                                    {formatDateTime(
+                                      request.requested_clock_out,
+                                    )}
                                   </p>
                                   {requestTouchesCurrentRange(request) && (
                                     <p className='mt-1 text-xs font-semibold text-amber-900'>
-                                      Pending adjustment for this report: {formatSignedSeconds(requestAdjustmentSeconds(request))}
+                                      Pending adjustment for this report:{' '}
+                                      {formatSignedSeconds(
+                                        requestAdjustmentSeconds(request),
+                                      )}
                                     </p>
                                   )}
                                   <p className='mt-2 text-sm text-stone-700'>
                                     Employee reason: {request.reason}
                                   </p>
-                                  <label htmlFor={`manager-note-${request.request_id}`} className='mt-3 block text-xs font-semibold text-stone-600'>
+                                  <label
+                                    htmlFor={`manager-note-${request.request_id}`}
+                                    className='mt-3 block text-xs font-semibold text-stone-600'
+                                  >
                                     Manager note (optional)
                                   </label>
                                   <textarea
                                     id={`manager-note-${request.request_id}`}
                                     rows={2}
-                                    value={activeManagerNoteId === request.request_id ? managerNote : ''}
+                                    value={
+                                      activeManagerNoteId === request.request_id
+                                        ? managerNote
+                                        : ''
+                                    }
                                     onFocus={() => {
-                                      if (activeManagerNoteId !== request.request_id) {
-                                        setActiveManagerNoteId(request.request_id)
+                                      if (
+                                        activeManagerNoteId !==
+                                        request.request_id
+                                      ) {
+                                        setActiveManagerNoteId(
+                                          request.request_id,
+                                        )
                                         setManagerNote('')
                                       }
                                     }}
@@ -2288,19 +2570,51 @@ function App() {
                                     className='mt-1 w-full resize-none rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm'
                                   />
                                   <div className='mt-3 flex flex-wrap gap-2'>
-                                    <button type='button' onClick={() => reviewCorrection(request.request_id, 'approved')}
-                                      disabled={reviewingRequestId !== null || submitting}
-                                      className='rounded-lg bg-[#2f352b] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50'>
-                                      {reviewingRequestId === request.request_id ? 'Saving...' : 'Approve'}
+                                    <button
+                                      type='button'
+                                      onClick={() =>
+                                        reviewCorrection(
+                                          request.request_id,
+                                          'approved',
+                                        )
+                                      }
+                                      disabled={
+                                        reviewingRequestId !== null ||
+                                        submitting
+                                      }
+                                      className='rounded-lg bg-[#2f352b] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50'
+                                    >
+                                      {reviewingRequestId === request.request_id
+                                        ? 'Saving...'
+                                        : 'Approve'}
                                     </button>
-                                    <button type='button' onClick={() => openPendingRequestEditor(request)}
-                                      disabled={reviewingRequestId !== null || submitting}
-                                      className='rounded-lg border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-800 disabled:opacity-50'>
+                                    <button
+                                      type='button'
+                                      onClick={() =>
+                                        openPendingRequestEditor(request)
+                                      }
+                                      disabled={
+                                        reviewingRequestId !== null ||
+                                        submitting
+                                      }
+                                      className='rounded-lg border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-800 disabled:opacity-50'
+                                    >
                                       Edit & Approve
                                     </button>
-                                    <button type='button' onClick={() => reviewCorrection(request.request_id, 'rejected')}
-                                      disabled={reviewingRequestId !== null || submitting}
-                                      className='rounded-lg border border-red-200 bg-white px-4 py-2 text-sm font-semibold text-red-700 disabled:opacity-50'>
+                                    <button
+                                      type='button'
+                                      onClick={() =>
+                                        reviewCorrection(
+                                          request.request_id,
+                                          'rejected',
+                                        )
+                                      }
+                                      disabled={
+                                        reviewingRequestId !== null ||
+                                        submitting
+                                      }
+                                      className='rounded-lg border border-red-200 bg-white px-4 py-2 text-sm font-semibold text-red-700 disabled:opacity-50'
+                                    >
                                       Reject
                                     </button>
                                   </div>
@@ -2353,8 +2667,23 @@ function App() {
                                         onClick={() =>
                                           openManagerEditShiftForm(shift)
                                         }
-                                        disabled={submitting || employeePending.some((request) => request.time_entry_id === shift.entry_id)}
-                                        title={employeePending.some((request) => request.time_entry_id === shift.entry_id) ? 'Review the pending correction above instead' : 'Edit this recorded shift'}
+                                        disabled={
+                                          submitting ||
+                                          employeePending.some(
+                                            (request) =>
+                                              request.time_entry_id ===
+                                              shift.entry_id,
+                                          )
+                                        }
+                                        title={
+                                          employeePending.some(
+                                            (request) =>
+                                              request.time_entry_id ===
+                                              shift.entry_id,
+                                          )
+                                            ? 'Review the pending correction above instead'
+                                            : 'Edit this recorded shift'
+                                        }
                                         className='rounded-full border border-stone-300 bg-white px-3 py-1 text-xs font-semibold text-stone-700 transition hover:bg-stone-100 disabled:opacity-50'
                                       >
                                         Edit
@@ -2399,46 +2728,100 @@ function App() {
           {pendingEditRequest && (
             <div className='fixed inset-0 z-50 flex items-end justify-center bg-stone-950/45 px-4 py-6 sm:items-center'>
               <div className='max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl sm:p-8'>
-                <h2 className='text-xl font-semibold text-stone-900'>Edit & Approve Request</h2>
+                <h2 className='text-xl font-semibold text-stone-900'>
+                  Edit & Approve Request
+                </h2>
                 <p className='mt-2 text-sm text-stone-600'>
-                  {pendingEditRequest.employee_name} · Submitted {formatDateTime(pendingEditRequest.created_at)}
+                  {pendingEditRequest.employee_name} · Submitted{' '}
+                  {formatDateTime(pendingEditRequest.created_at)}
                 </p>
                 <p className='mt-2 rounded-xl bg-amber-50 p-3 text-sm text-amber-900'>
-                  Original employee request: {formatDateTime(pendingEditRequest.requested_clock_in)} – {formatDateTime(pendingEditRequest.requested_clock_out)}
+                  Original employee request:{' '}
+                  {formatDateTime(pendingEditRequest.requested_clock_in)} –{' '}
+                  {formatDateTime(pendingEditRequest.requested_clock_out)}
                 </p>
                 {errorMessage && (
                   <p className='mt-3 rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-800'>
                     {errorMessage}
                   </p>
                 )}
-                <form onSubmit={submitEditedPendingRequest} className='mt-5 space-y-4'>
+                <form
+                  onSubmit={submitEditedPendingRequest}
+                  className='mt-5 space-y-4'
+                >
                   <div>
-                    <label htmlFor='pending-edit-clock-in' className='mb-1 block text-sm font-semibold'>Approved clock-in</label>
-                    <input id='pending-edit-clock-in' type='datetime-local' required value={pendingEditClockIn}
-                      onChange={(event) => setPendingEditClockIn(event.target.value)}
-                      className='w-full rounded-xl border border-stone-300 px-3 py-3' />
+                    <label
+                      htmlFor='pending-edit-clock-in'
+                      className='mb-1 block text-sm font-semibold'
+                    >
+                      Approved clock-in
+                    </label>
+                    <input
+                      id='pending-edit-clock-in'
+                      type='datetime-local'
+                      required
+                      value={pendingEditClockIn}
+                      onChange={(event) =>
+                        setPendingEditClockIn(event.target.value)
+                      }
+                      className='w-full rounded-xl border border-stone-300 px-3 py-3'
+                    />
                   </div>
                   <div>
-                    <label htmlFor='pending-edit-clock-out' className='mb-1 block text-sm font-semibold'>Approved clock-out</label>
-                    <input id='pending-edit-clock-out' type='datetime-local' required value={pendingEditClockOut}
-                      onChange={(event) => setPendingEditClockOut(event.target.value)}
-                      className='w-full rounded-xl border border-stone-300 px-3 py-3' />
+                    <label
+                      htmlFor='pending-edit-clock-out'
+                      className='mb-1 block text-sm font-semibold'
+                    >
+                      Approved clock-out
+                    </label>
+                    <input
+                      id='pending-edit-clock-out'
+                      type='datetime-local'
+                      required
+                      value={pendingEditClockOut}
+                      onChange={(event) =>
+                        setPendingEditClockOut(event.target.value)
+                      }
+                      className='w-full rounded-xl border border-stone-300 px-3 py-3'
+                    />
                   </div>
                   <div>
-                    <label htmlFor='pending-edit-reason' className='mb-1 block text-sm font-semibold'>Manager reason (required)</label>
-                    <textarea id='pending-edit-reason' value={pendingEditReason} required rows={3}
-                      onChange={(event) => setPendingEditReason(event.target.value)}
+                    <label
+                      htmlFor='pending-edit-reason'
+                      className='mb-1 block text-sm font-semibold'
+                    >
+                      Manager reason (required)
+                    </label>
+                    <textarea
+                      id='pending-edit-reason'
+                      value={pendingEditReason}
+                      required
+                      rows={3}
+                      onChange={(event) =>
+                        setPendingEditReason(event.target.value)
+                      }
                       placeholder='Why are you changing the requested times?'
-                      className='w-full rounded-xl border border-stone-300 px-3 py-3' />
+                      className='w-full rounded-xl border border-stone-300 px-3 py-3'
+                    />
                   </div>
-                  <p className='text-xs text-stone-500'>Saving approves these times and preserves the originally submitted times in the request edit history.</p>
+                  <p className='text-xs text-stone-500'>
+                    Saving approves these times and preserves the originally
+                    submitted times in the request edit history.
+                  </p>
                   <div className='flex flex-wrap gap-3'>
-                    <button type='submit' disabled={submitting}
-                      className='rounded-xl bg-[#2f352b] px-5 py-3 font-semibold text-white disabled:opacity-50'>
+                    <button
+                      type='submit'
+                      disabled={submitting}
+                      className='rounded-xl bg-[#2f352b] px-5 py-3 font-semibold text-white disabled:opacity-50'
+                    >
                       {submitting ? 'Saving...' : 'Save & Approve'}
                     </button>
-                    <button type='button' onClick={closePendingRequestEditor} disabled={submitting}
-                      className='rounded-xl border border-stone-300 bg-white px-5 py-3 font-semibold text-stone-700 disabled:opacity-50'>
+                    <button
+                      type='button'
+                      onClick={closePendingRequestEditor}
+                      disabled={submitting}
+                      className='rounded-xl border border-stone-300 bg-white px-5 py-3 font-semibold text-stone-700 disabled:opacity-50'
+                    >
                       Cancel
                     </button>
                   </div>
@@ -2608,7 +2991,7 @@ function App() {
             showRosterDetails={false}
             usingCachedRoster={usingCachedRoster}
             rosterSavedAt={rosterSavedAt}
-            onRetry={() => void loadEmployees()}
+            onRetry={retryConnection}
             loading={loading}
           />
         )}
@@ -2954,7 +3337,10 @@ function App() {
                   htmlFor='correction-reason'
                   className='mb-2 block text-sm font-semibold text-stone-700'
                 >
-                  {t.reason} <span className='text-red-700' aria-hidden='true'>*</span>
+                  {t.reason}{' '}
+                  <span className='text-red-700' aria-hidden='true'>
+                    *
+                  </span>
                 </label>
 
                 <textarea
@@ -2971,7 +3357,9 @@ function App() {
                   placeholder={t.reasonPlaceholder}
                   aria-required='true'
                   aria-invalid={showReasonWarning}
-                  aria-describedby={showReasonWarning ? 'correction-reason-hint' : undefined}
+                  aria-describedby={
+                    showReasonWarning ? 'correction-reason-hint' : undefined
+                  }
                   className={`w-full resize-none rounded-xl border bg-stone-50 px-4 py-3 text-stone-900 outline-none focus:ring-4 ${
                     showReasonWarning
                       ? 'border-red-500 focus:border-red-600 focus:ring-red-500/15'
@@ -2979,7 +3367,11 @@ function App() {
                   }`}
                 />
                 {showReasonWarning && (
-                  <p id='correction-reason-hint' role='alert' className='mt-2 text-sm font-medium text-red-700'>
+                  <p
+                    id='correction-reason-hint'
+                    role='alert'
+                    className='mt-2 text-sm font-medium text-red-700'
+                  >
                     {t.reasonTooShort}
                   </p>
                 )}
