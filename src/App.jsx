@@ -42,6 +42,10 @@ async function clockRpc(name, payload = {}) {
       params.clockOut = payload.p_clock_out
       params.reason = payload.p_edit_reason
       break
+    case 'manager_delete_shift':
+      params.timeEntryId = payload.p_time_entry_id
+      params.reason = payload.p_reason
+      break
     case 'manager_create_manual_shift':
     case 'manager_update_time_entry':
       params.clockIn = payload.p_clock_in
@@ -521,6 +525,8 @@ function App() {
   const [managerShiftClockIn, setManagerShiftClockIn] = useState('')
   const [managerShiftClockOut, setManagerShiftClockOut] = useState('')
   const [managerShiftReason, setManagerShiftReason] = useState('')
+  const [deleteShiftTarget, setDeleteShiftTarget] = useState(null)
+  const [deleteShiftReason, setDeleteShiftReason] = useState('')
 
   const currentWeekStart = getStartOfWeek(new Date())
 
@@ -1319,6 +1325,58 @@ function App() {
     )
     setManagerShiftReason('')
     setErrorMessage('')
+  }
+
+  function openManagerDeleteShiftForm(shift) {
+    if (!shift?.clock_out || submitting) return
+    setDeleteShiftTarget(shift)
+    setDeleteShiftReason('')
+    setErrorMessage('')
+  }
+
+  function closeManagerDeleteShiftForm() {
+    if (submitting) return
+    setDeleteShiftTarget(null)
+    setDeleteShiftReason('')
+    setErrorMessage('')
+  }
+
+  async function submitManagerDeleteShift(event) {
+    event.preventDefault()
+    if (!isManagerRoute || !loggedInEmployee || !deleteShiftTarget || submitting) return
+    if (connectionUnavailable) {
+      setErrorMessage('Connection required to delete a shift.')
+      return
+    }
+    const reason = deleteShiftReason.trim()
+    if (reason.length < 3 || reason.length > 500) {
+      setErrorMessage('Enter a deletion reason (3–500 characters).')
+      return
+    }
+
+    setSubmitting(true)
+    setErrorMessage('')
+    try {
+      const { error } = await clockRpc('manager_delete_shift', {
+        p_manager_id: loggedInEmployee.id,
+        p_manager_pin: pin,
+        p_time_entry_id: deleteShiftTarget.entry_id,
+        p_reason: reason,
+      })
+      if (error) {
+        setErrorMessage(error.message || 'Could not delete shift.')
+        return
+      }
+      setDeleteShiftTarget(null)
+      setDeleteShiftReason('')
+      await refreshManagerDashboard()
+      setSuccessMessage('Shift deleted. Audit copy saved.')
+    } catch (error) {
+      console.error('Delete shift failed:', error)
+      setErrorMessage('Could not delete shift.')
+    } finally {
+      setSubmitting(false)
+    }
   }
 
   async function submitManagerShiftForm(event) {
@@ -2689,6 +2747,26 @@ function App() {
                                         Edit
                                       </button>
 
+                                      <button
+                                        type='button'
+                                        onClick={() => openManagerDeleteShiftForm(shift)}
+                                        disabled={
+                                          submitting ||
+                                          !shift.clock_out ||
+                                          employeePending.some(
+                                            (request) => request.time_entry_id === shift.entry_id,
+                                          )
+                                        }
+                                        title={
+                                          !shift.clock_out
+                                            ? 'Clock out before deleting a shift'
+                                            : 'Delete this shift (audit copy retained)'
+                                        }
+                                        className='rounded-full border border-red-200 bg-white px-3 py-1 text-xs font-semibold text-red-700 transition hover:bg-red-50 disabled:opacity-50'
+                                      >
+                                        Delete
+                                      </button>
+
                                       {!shift.clock_out && (
                                         <span className='rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-semibold text-emerald-700'>
                                           Active
@@ -2822,6 +2900,49 @@ function App() {
                       disabled={submitting}
                       className='rounded-xl border border-stone-300 bg-white px-5 py-3 font-semibold text-stone-700 disabled:opacity-50'
                     >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {deleteShiftTarget && (
+            <div className='fixed inset-0 z-[60] flex items-end justify-center bg-stone-950/60 px-4 py-6 sm:items-center'>
+              <div role='dialog' aria-modal='true' aria-labelledby='delete-shift-title' className='max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl sm:p-8'>
+                <h2 id='delete-shift-title' className='text-2xl font-semibold text-red-800'>Delete Shift?</h2>
+                <p className='mt-3 text-sm text-stone-700'>
+                  <strong>{deleteShiftTarget.employee_name}</strong> — {' '}
+                  {formatDateTime(deleteShiftTarget.clock_in)} to {' '}
+                  {formatDateTime(deleteShiftTarget.clock_out)}
+                </p>
+                <p className='mt-3 text-sm text-stone-600'>
+                  This removes the shift from payroll totals and employee history.
+                  An audit copy, deletion reason, and manager identity are retained.
+                </p>
+                <form onSubmit={submitManagerDeleteShift} className='mt-5 space-y-4'>
+                  <div>
+                    <label htmlFor='delete-shift-reason' className='mb-2 block text-sm font-semibold text-stone-700'>Reason for deletion</label>
+                    <textarea
+                      id='delete-shift-reason'
+                      value={deleteShiftReason}
+                      onChange={(event) => setDeleteShiftReason(event.target.value)}
+                      minLength={3}
+                      maxLength={500}
+                      rows={3}
+                      required
+                      disabled={submitting}
+                      placeholder='Example: Accidental 2-second punch after clocking out.'
+                      className='w-full rounded-xl border border-stone-300 px-4 py-3 text-base'
+                    />
+                  </div>
+                  {errorMessage && <p role='alert' className='text-sm text-red-700'>{errorMessage}</p>}
+                  <div className='flex flex-wrap gap-3'>
+                    <button type='submit' disabled={submitting || deleteShiftReason.trim().length < 3} className='rounded-xl bg-red-700 px-5 py-3 font-semibold text-white disabled:opacity-50'>
+                      {submitting ? 'Deleting...' : 'Confirm Delete Shift'}
+                    </button>
+                    <button type='button' onClick={closeManagerDeleteShiftForm} disabled={submitting} className='rounded-xl border border-stone-300 bg-white px-5 py-3 font-semibold text-stone-700 disabled:opacity-50'>
                       Cancel
                     </button>
                   </div>

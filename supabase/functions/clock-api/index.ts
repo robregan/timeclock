@@ -76,6 +76,9 @@ function dbOperationError(error: { message?: string }, fallback: string) {
     "Edit reason is required",
     "Manager reason must contain at least 3 characters",
     "Time entry not found",
+    "Shift is still clocked in",
+    "Shift has correction history; review before deleting",
+    "Shift is linked to an offline punch; review before deleting",
   ];
   return knownErrors.find((item) => message.includes(item)) ?? fallback;
 }
@@ -129,6 +132,7 @@ const allowedActions = [
   "manager_approve_edited_request",
   "manager_create_manual_shift",
   "manager_update_time_entry",
+  "manager_delete_shift",
   
 ];
 
@@ -542,6 +546,32 @@ if (
     );
   }
 
+  return respond({ data });
+}
+
+// A manager may delete an ended shift; the database stores an audit copy.
+if (action === "manager_delete_shift") {
+  if (actor.id !== actorId || actor.role !== "manager") {
+    return respond({ error: "Not authorized" }, 403);
+  }
+  const timeEntryId = params?.timeEntryId;
+  const reason = params?.reason;
+  if (!validUuid(timeEntryId)) {
+    return respond({ error: "Invalid shift ID" }, 400);
+  }
+  if (typeof reason !== "string" || reason.trim().length < 3 || reason.trim().length > 500) {
+    return respond({ error: "Deletion reason must contain 3 to 500 characters" }, 400);
+  }
+  const { data, error } = await supabase.rpc("manager_delete_shift", {
+    p_manager_id: actor.id,
+    p_manager_pin: pin,
+    p_time_entry_id: timeEntryId,
+    p_reason: reason.trim(),
+  });
+  if (error) {
+    console.error("Manager delete shift failed", error.code);
+    return respond({ error: dbOperationError(error, "Unable to delete shift") }, 400);
+  }
   return respond({ data });
 }
 
